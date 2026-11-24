@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 import warnings
 from dataclasses import dataclass, replace
 
@@ -409,6 +410,23 @@ def _resolve_augment_fn(spec: str | AugmentFnConfig):
         f"augment_fn(sample) -> sample, got {type(fn).__name__}"
     )
     return fn
+
+
+_FIRST_NOTICE = 30.0  # seconds a read may take before the worker says that it is waiting
+
+
+def _result(future: ts.Future, volume: VolumeConfig):
+    """The result of a read, waited for as long as it takes. A long wait is reported on stderr:
+    after 30 s and then each time it has doubled, so a run waiting for a bucket is not silent."""
+    waited, patience = 0.0, _FIRST_NOTICE
+    while True:
+        try:
+            return future.result(timeout=patience)
+        except TimeoutError:
+            waited += patience
+            patience = waited
+            print(f"[miao] still waiting for a read from volume {volume.name} ({volume.path}) "
+                  f"after {waited:g} s", file=sys.stderr, flush=True)
 
 
 class VolumeDataset(torch.utils.data.Dataset):
@@ -1601,11 +1619,11 @@ class VolumeDataset(torch.utils.data.Dataset):
                     lbl_pads.append(None)
                     lbl_lookups.append(None)
 
-        # Phase 2: Collect results (all reads already completed when batch exited)
+        # Phase 2: Collect results (the reads were issued when the batch exited)
         for img_future, lbl_future, lbl_pad, lbl_lookup in zip(
             img_futures, lbl_futures, lbl_pads, lbl_lookups
         ):
-            patch = np.asarray(img_future.result())
+            patch = np.asarray(_result(img_future, vol_info.config))
             if has_img_channel and not wants_channel:
                 c_idx = vol_info.img_axes.index("c")
                 patch = np.squeeze(patch, axis=c_idx)
@@ -1647,7 +1665,7 @@ class VolumeDataset(torch.utils.data.Dataset):
             img_crops.append(patch)
 
             if lbl_future is not None:
-                lbl = np.asarray(lbl_future.result())
+                lbl = np.asarray(_result(lbl_future, vol_info.config))
 
                 if has_lbl_channel and vol_info.lbl_axes is not None:
                     c_idx = vol_info.lbl_axes.index("c")

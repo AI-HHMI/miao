@@ -1,14 +1,17 @@
 """Tests for VolumeDataset."""
 
+import threading
 from pathlib import Path
 
 import numpy as np
 import pytest
+import tensorstore as ts
 import torch
 
+import miao.dataset
 from miao import collate_deferred, finish_images
-from miao.config import MiaoConfig
-from miao.dataset import VolumeDataset
+from miao.config import MiaoConfig, VolumeConfig
+from miao.dataset import VolumeDataset, _result
 
 # Level voxel sizes of the standard 64^3 fixture are [1,1,1], [2,2,2], [4,4,4], so these
 # resolutions map exactly to pyramid levels 0, 1, 2 (downsample ratio 1).
@@ -2449,3 +2452,35 @@ class TestLevelChoice:
             s = ds[i]
             assert s["meta"]["source_levels"] == [1]
             assert s["img"].shape == (1, 8, 8, 8)
+
+
+class TestWaitingForARead:
+    """`_result` waits for a read as long as it takes and reports a long wait on stderr."""
+
+    VOLUME = VolumeConfig(name="v", path="gs://bucket/dir", image_key="raw", format="precomputed")
+    NOTICE = "[miao] still waiting for a read from volume v (gs://bucket/dir) after {} s"
+
+    def test_a_read_that_is_ready_is_returned_in_silence(self, capsys):
+        promise, future = ts.Promise.new()
+        promise.set_result(7)
+        assert _result(future, self.VOLUME) == 7
+        assert capsys.readouterr().err == ""
+
+    def test_a_slow_read_is_reported_and_then_returned(self, capsys, monkeypatch):
+        """Notices after 0.2 s and 0.4 s; the read arrives at 0.6 s, before the third at 0.8 s."""
+        monkeypatch.setattr(miao.dataset, "_FIRST_NOTICE", 0.2)
+        promise, future = ts.Promise.new()
+        timer = threading.Timer(0.6, promise.set_result, args=(7,))
+        timer.start()
+        assert _result(future, self.VOLUME) == 7
+        timer.join()
+        assert capsys.readouterr().err.splitlines() == [self.NOTICE.format(0.2),
+                                                       self.NOTICE.format(0.4)]
+
+    def test_a_read_that_fails_raises_its_error(self, capsys):
+        promise, future = ts.Promise.new()
+        promise.set_exception(ValueError("no such chunk"))
+        with pytest.raises(ValueError, match="no such chunk"):
+            _result(future, self.VOLUME)
+        assert capsys.readouterr().err == ""
+

@@ -196,6 +196,9 @@ tensorstore_context:
 
 - By default tensorstore retries a failed bucket request 32 times, which takes about 15 minutes,
   and then the read raises. `s3://` paths have `s3_request_retries`.
+- tensorstore is silent while it retries. So a worker that has waited 30 s for a read says so on
+  stderr, and again each time the wait has doubled:
+  `[miao] still waiting for a read from volume <name> (<path>) after 30 s`.
 - `gcs_request_concurrency`, `http_request_concurrency` and `s3_request_concurrency` (`{limit: n}`)
   cap the requests a worker has open at once, 32 by default.
 - A misspelled or invalid setting is refused when the config loads. So are tensorstore's rate
