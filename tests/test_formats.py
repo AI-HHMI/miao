@@ -21,7 +21,7 @@ from conftest import _create_ome_ngff_zarr2
 from miao.config import MiaoConfig, VolumeConfig
 from miao.dataset import VolumeDataset
 from miao.formats import read_metadata
-from miao.store import is_url, join_path, open_store
+from miao.store import create_context, is_url, join_path, open_store
 
 SHAPE = (64, 64, 48)  # level 0, x y z
 VOXEL = [8.0, 8.0, 8.0]  # nm
@@ -353,6 +353,79 @@ def test_url_zarr_is_refused(stores):
         read_metadata(Path(stores["zarr"]["path"]).as_uri(), "raw", "zarr2")
     with pytest.raises(ValueError, match="URL path is read for"):
         _dataset(_url(stores["zarr"]), resolutions=[[8, 8, 8]])
+
+
+# --- tensorstore context settings -------------------------------------------------------------------
+
+RETRIES = {"gcs_request_retries": {"max_retries": 680}, "http_request_retries": {"max_retries": 680}}
+MINIMAL = {"volumes": [{"name": "v", "path": "/x", "image_key": "raw", "format": "zarr2"}],
+           "resolutions": [[8, 8, 8]], "output_axes": "lcxyz", "patch_size": [8, 8, 8]}
+
+
+def test_context_settings_reach_the_context():
+    spec = create_context(RETRIES).spec.to_json()
+    assert spec["gcs_request_retries"] == {"max_retries": 680}
+    assert spec["http_request_retries"] == {"max_retries": 680}
+    assert "gcs_request_retries" not in create_context().spec.to_json()
+
+
+def test_miao_sets_a_cache_and_a_file_read_limit_unless_the_settings_do():
+    spec = create_context(RETRIES).spec.to_json()
+    assert spec["cache_pool"]["total_bytes_limit"] == 1 << 30
+    assert spec["file_io_concurrency"]["limit"] == 64
+    spec = create_context({"cache_pool": {"total_bytes_limit": 1 << 20}}).spec.to_json()
+    assert spec["cache_pool"]["total_bytes_limit"] == 1 << 20
+    assert spec["file_io_concurrency"]["limit"] == 64
+
+
+def test_a_dataset_opens_its_stores_with_the_configured_context(stores, monkeypatch):
+    """A worker's context carries `tensorstore_context`, and the patches read through it are the
+    same."""
+    import miao.dataset
+
+    seen = []
+    real = miao.dataset.create_context
+
+    def spy(*args):
+        seen.append(args)
+        return real(*args)
+
+    monkeypatch.setattr(miao.dataset, "create_context", spy)
+    entry = _url(stores["precomputed"])
+    _assert_same_patches(_dataset(entry, resolutions=[[8, 8, 8]]),
+                         _dataset(entry, resolutions=[[8, 8, 8]], tensorstore_context=RETRIES))
+    assert [args[0] for args in seen] == [{}, RETRIES]
+
+
+@pytest.mark.parametrize("settings, message", [
+    ({"gcs_request_retrys": {"max_retries": 680}}, "Invalid context resource identifier"),
+    ({"gcs_request_retries": {"max_retrys": 680}}, "extra members"),
+    ({"gcs_request_retries": {"max_retries": 0}}, "Expected integer in the range"),
+    ({"experimental_gcs_rate_limiter": {"read_rate": 20}}, "ignores a rate limiter"),
+], ids=["unknown name", "unknown key", "invalid value", "rate limiter"])
+def test_context_settings_miao_cannot_pass_on_are_refused(settings, message):
+    """At load time, not at a worker's first read."""
+    with pytest.raises(ValidationError, match=message):
+        MiaoConfig(**MINIMAL, tensorstore_context=settings)
+
+
+@pytest.mark.parametrize("key, value, write", [
+    ("cache_bytes", 1 << 30, "cache_pool: {total_bytes_limit: <bytes>}"),
+    ("file_io_concurrency", 64, "file_io_concurrency: {limit: <n>}"),
+])
+def test_the_two_keys_tensorstore_context_replaced_say_what_to_write(key, value, write):
+    with pytest.raises(ValidationError) as refused:
+        MiaoConfig(**MINIMAL, **{key: value})
+    assert f"`{key}` was replaced by `tensorstore_context`" in str(refused.value)
+    assert f"`tensorstore_context: {{{write}}}`" in str(refused.value)
+
+
+def test_a_config_with_context_settings_loads_from_its_own_dump():
+    """mia-train expands a config by dumping it and loading the dump."""
+    cfg = MiaoConfig(**MINIMAL, tensorstore_context=RETRIES)
+    for dump in (cfg.model_dump(), cfg.model_dump(mode="json")):
+        assert MiaoConfig(**dump).tensorstore_context == RETRIES
+    assert MiaoConfig(**MiaoConfig(**MINIMAL).model_dump()).tensorstore_context == {}
 
 
 # --- config ---------------------------------------------------------------------------------------

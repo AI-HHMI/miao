@@ -1168,7 +1168,7 @@ class VolumeDataset(torch.utils.data.Dataset):
         """Lazily create tensorstore handles for the current worker."""
         worker_id = self._get_worker_id()
         if worker_id not in self._worker_stores:
-            ctx = create_context(self.config.cache_bytes, self.config.file_io_concurrency)
+            ctx = create_context(self.config.tensorstore_context)
             stores: dict = {}
             for vol_info in self._volumes:
                 vol_name = vol_info.config.name

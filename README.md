@@ -172,13 +172,34 @@ volumes:
 ```
 
 - A public bucket is read without credentials.
-- Nothing is written to disk. A window is downloaded each time it is read; `cache_bytes` of it
-  stay in each worker's memory.
+- Nothing is written to disk. A window is downloaded each time it is read; each worker's cache
+  (1 GB by default) keeps the most recent data in memory.
 - A URL has no directory to list, so the levels of an N5 group are found by asking for `s0`, `s1`,
   ... in turn. Behind a URL a pyramid must start at `s0` or `s1` and have no gaps.
 - OME-NGFF zarr is read from local paths only.
 - For a public S3 bucket, `https://<bucket>.s3.amazonaws.com/dir` opens faster than
   `s3://<bucket>/dir`, which first looks for AWS credentials.
+
+#### Tensorstore settings
+
+`tensorstore_context` holds settings for the tensorstore context each worker reads through, in
+tensorstore's own names. miao sets two of them unless the config does: a 1 GB cache per worker and
+64 concurrent file reads.
+
+```yaml
+tensorstore_context:
+  cache_pool: {total_bytes_limit: 2147483648}    # each worker's cache: 2 GB instead of 1 GB
+  file_io_concurrency: {limit: 16}               # file reads at once: 16 instead of 64
+  gcs_request_retries: {max_retries: 680}        # gs:// paths: retry for about 6 hours
+  http_request_retries: {max_retries: 680}       # http:// and https:// paths: the same
+```
+
+- By default tensorstore retries a failed bucket request 32 times, which takes about 15 minutes,
+  and then the read raises. `s3://` paths have `s3_request_retries`.
+- `gcs_request_concurrency`, `http_request_concurrency` and `s3_request_concurrency` (`{limit: n}`)
+  cap the requests a worker has open at once, 32 by default.
+- A misspelled or invalid setting is refused when the config loads. So are tensorstore's rate
+  limiters, which it ignores for a store opened from a URL.
 
 ### Random resolution sampling
 
@@ -537,8 +558,7 @@ dimensions are picked up automatically when present. Unknown keys are rejected, 
 | `chunk_aligned` | `false` | Keep random patches inside a single stored chunk, per axis where the chunk is at least patch-sized |
 | `bbox_mode` | `"absolute"` | `bbox` in world coords, or `"relative"` to the finest-level crop center |
 | `image_dtype` | `"float32"` | Output image dtype: `"float32"`, `"bfloat16"` or `"float16"` |
-| `cache_bytes` | `1 << 30` | TensorStore cache size in bytes (1 GB) |
-| `file_io_concurrency` | `64` | Concurrent TensorStore file reads |
+| `tensorstore_context` | `{}` | Settings for each worker's TensorStore context: its cache (1 GB by default), concurrent file reads (64 by default), how long to retry a bucket — see [Tensorstore settings](#tensorstore-settings) |
 | `augment_fn` | — | Dotted path to an `augment_fn`, or `{factory, kwargs}` — see [Augmentation](#augmentation) |
 | `defer_image_ops` | `false` | Defers image ops, like resampling and normalization, to the GPU — see [Moving all image processing to the GPU](#moving-all-image-processing-to-the-gpu) |
 
@@ -633,7 +653,8 @@ physical thickness all survive collation. Index a single scale out with `batch["
 
 - `samples_per_epoch` counts per sub-dataset, so `len(ConcatDataset)` is the sum of three. Set them
   unequally to bias the orientation mix.
-- Each `VolumeDataset` opens its own TensorStore cache per worker — divide `cache_bytes` by three.
+- Each `VolumeDataset` opens its own TensorStore cache per worker — set `cache_pool` in
+  `tensorstore_context` to a third of the size you want in total.
 - Both rotations are out, since they want a cubic `patch_size`. Flip and transpose the planes
   yourself.
 - Mixing labelled and unlabelled volumes breaks collation: an empty `label` will not stack against a

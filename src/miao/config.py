@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import itertools
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -319,8 +319,10 @@ class MiaoConfig(BaseModel):
     patch_size: list[int]
     bbox_mode: Literal["absolute", "relative"] = "absolute"
     samples_per_epoch: int = 1000
-    cache_bytes: int = 1 << 30  # 1 GB
-    file_io_concurrency: int = 64
+    # Settings for the tensorstore context each worker reads through, in tensorstore's own names.
+    # miao sets a 1 GB cache (`cache_pool`) and 64 concurrent file reads (`file_io_concurrency`)
+    # unless they are set here. See the README, "Tensorstore settings".
+    tensorstore_context: dict[str, Any] = Field(default_factory=dict)
     sampling: Literal["random", "sequential"] = "random"
     # Exponent for automatic volume-size weighting in `sampling: random` mode. Volume i is drawn
     # with probability proportional to
@@ -365,6 +367,43 @@ class MiaoConfig(BaseModel):
     def validate_size_weighting_exponent(cls, v: float) -> float:
         if v < 0:
             raise ValueError(f"size_weighting_exponent must be >= 0, got {v}")
+        return v
+
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_replaced_keys(cls, data: Any) -> Any:
+        """Two settings that were keys of their own now live in `tensorstore_context`."""
+        replaced = {
+            "cache_bytes": "cache_pool: {total_bytes_limit: <bytes>}",
+            "file_io_concurrency": "file_io_concurrency: {limit: <n>}",
+        }
+        if isinstance(data, dict):
+            for key, entry in replaced.items():
+                if key in data:
+                    raise ValueError(
+                        f"`{key}` was replaced by `tensorstore_context`. Write "
+                        f"`tensorstore_context: {{{entry}}}` instead."
+                    )
+        return data
+
+    @field_validator("tensorstore_context")
+    @classmethod
+    def validate_tensorstore_context(cls, v: dict[str, Any]) -> dict[str, Any]:
+        """Refuse a setting that would be ignored or misread, when the config loads rather than
+        at a worker's first read."""
+        if not v:
+            return v
+        # tensorstore applies a rate limiter only to a store whose own spec names it, and miao
+        # opens a bucket store from its URL, so one set here would limit nothing.
+        ignored = sorted(k for k in v if k.endswith("_rate_limiter"))
+        if ignored:
+            raise ValueError(
+                f"tensorstore_context cannot set {ignored}: tensorstore ignores a rate limiter "
+                "for a store opened from a URL, which is how miao opens bucket stores"
+            )
+        from miao.store import create_context
+
+        create_context(v)  # tensorstore refuses an unknown name or an invalid value here
         return v
 
     @model_validator(mode="after")

@@ -34,14 +34,18 @@ def _kvstore(directory: str | Path) -> dict | str:
     return {"driver": "file", "path": str(directory)}
 
 
-def create_context(cache_bytes: int = 1 << 30, concurrency: int = 64) -> ts.Context:
-    """Create a shared tensorstore Context with cache pool."""
-    return ts.Context(
-        {
-            "cache_pool": {"total_bytes_limit": cache_bytes},
-            "file_io_concurrency": {"limit": concurrency},
-        }
-    )
+# What miao sets in every context unless `MiaoConfig.tensorstore_context` does: each worker's
+# cache (1 GB) and how many files it reads at once.
+DEFAULT_CONTEXT = {
+    "cache_pool": {"total_bytes_limit": 1 << 30},
+    "file_io_concurrency": {"limit": 64},
+}
+
+
+def create_context(settings: dict | None = None) -> ts.Context:
+    """Create a shared tensorstore Context from `settings`, written in tensorstore's own names
+    (`MiaoConfig.tensorstore_context`). A setting replaces miao's default of the same name."""
+    return ts.Context({**DEFAULT_CONTEXT, **(settings or {})})
 
 
 def open_store(
