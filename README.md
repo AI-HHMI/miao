@@ -15,18 +15,23 @@ pip install miao-io
 ```yaml
 # config.yaml
 volumes:
-  - name: sample_a
+  - name: sample_a                 # OME-NGFF zarr on local disk
     path: /data/sample_A.zarr
     image_key: raw
-    label_key: labels/seg      # optional
-    format: zarr2              # zarr2, zarr3, n5 or precomputed
-    weight: 0.5                # optional
+    format: zarr2                  # zarr2, zarr3, n5 or precomputed
+    weight: 0.5                    # optional
+    # label_key: labels/seg        # optional; set it on every volume or on none
 
-  - name: sample_b
-    path: /data/sample_B.zarr
-    image_key: predictions
-    format: zarr3
-    weight: 0.5
+  - name: sample_b                 # N5 on local disk
+    path: /data/sample_B.n5
+    image_key: volumes/raw
+    format: n5
+
+  - name: male_cns                 # Neuroglancer precomputed, read straight from a public bucket
+    path: gs://flyem-male-cns
+    image_key: em/em-clahe-jpeg
+    format: precomputed
+    bounding_box: [[12032, 86272], [12544, 44800], [19712, 39424]]   # optional: a box around the tissue
 
 resolutions: [[8, 8, 8], [16, 16, 16], [32, 32, 32]]   # output voxel size per scale
 output_axes: lcxyz
@@ -42,8 +47,11 @@ dataset = VolumeDataset(load_config("config.yaml"))
 loader = DataLoader(dataset, batch_size=4, shuffle=True)
 
 for batch in loader:
-    img, label = batch["img"], batch["label"]
+    img = batch["img"]   # batch["label"] holds the labels when the volumes have a `label_key`
 ```
+
+The three volumes are stored in three formats, and the third is read straight from a public
+bucket. [Data sources](#data-sources) describes the formats and bucket URLs.
 
 Runnable notebooks live in [`examples/`](examples/).
 
@@ -73,39 +81,20 @@ as `(B, L, C, Z, Y, X)`. `L` is the number of scales, `Nd` the number of spatial
 Spatial entries of `bbox`, `pixel_size` and every `meta` field are in `output_axes` spatial
 order.
 
-## Resolutions
+## Data sources
 
-Scales are addressed by **desired output resolution** — physical voxel size per axis, in the zarr's
-OME `coordinateTransformations` unit (e.g. nanometers). One `resolutions` list therefore serves
-volumes with wildly different pyramid layouts, and any volume can override it with its own.
+miao reads every volume through tensorstore, from local disk or from a bucket. A volume's `format`
+says how it is stored.
 
-Per sample, miao:
+### Formats
 
-1. draws a volume with probability ∝ `weight * size ** size_weighting_exponent`, then a random
-   coordinate in its finest-scale (level-0) space;
-2. for each requested resolution, picks the coarsest pyramid level whose effective voxel size is
-   still ≤ the target on every axis, preferring downsampling — or the finest stored level,
-   upsampled, if the target is finer than anything on disk. An axis already coarser than the
-   target at the finest level (the z of a 4×4×40 nm store asked for 8 nm) may stay as coarse as it
-   is there, so such a store reads its 8×8×40 level rather than shrinking 4×4 down;
-3. reads `ceil(patch_size × target_resolution / effective_level_voxel_size)` voxels centered on
-   that coordinate and resamples them to `patch_size` — trilinear for images, nearest for labels.
+| `format` | `path` | `image_key` | Voxel sizes come from |
+|---|---|---|---|
+| `zarr2`, `zarr3` | The zarr container | The OME-NGFF multiscale group | The group's `multiscales` metadata |
+| `n5` | The N5 container | The group that holds `s0`, `s1`, ... | The N5 attributes, by the rules below |
+| `precomputed` | The directory that holds the volumes | A volume: a directory with an `info` file | The volume's `info` file |
 
-Every crop thus holds the same voxel count while covering a wider physical extent at coarser scales.
-
-### Effective voxel sizes
-
-Every resolution here is an **effective** voxel size: the size of one voxel in the specimen, not in
-the microscope. With `exp_factor: F` it is the stored `coordinateTransformations` scale divided by
-`F` — a 4× expanded sample imaged at 200 nm holds 50 nm of biology per voxel. `exp_factor` defaults
-to `1.0`, so stored and effective sizes are identical for unexpanded data.
-
-Set `exp_factor` only for stores whose OME metadata lacks the correction. A multiscale-level (outer)
-`coordinateTransformations` scale is applied automatically, and would otherwise count twice.
-
-Level selection, read extents, `pixel_size` and `meta["resolutions"]` are all in effective units,
-which is what lets one `resolutions` list mix expanded and unexpanded volumes. `bounding_box` and
-`meta["coordinate"]` are level-0 voxel *indices*, so `exp_factor` does not affect them.
+`label_key` names a volume's labels in the same way as `image_key` names its image.
 
 ### N5 and Neuroglancer precomputed stores
 
@@ -202,6 +191,40 @@ tensorstore_context:
   cap the requests a worker has open at once, 32 by default.
 - A misspelled or invalid setting is refused when the config loads. So are tensorstore's rate
   limiters, which it ignores for a store opened from a URL.
+
+## Resolutions
+
+Scales are addressed by **desired output resolution** — physical voxel size per axis, in the zarr's
+OME `coordinateTransformations` unit (e.g. nanometers). One `resolutions` list therefore serves
+volumes with wildly different pyramid layouts, and any volume can override it with its own.
+
+Per sample, miao:
+
+1. draws a volume with probability ∝ `weight * size ** size_weighting_exponent`, then a random
+   coordinate in its finest-scale (level-0) space;
+2. for each requested resolution, picks the coarsest pyramid level whose effective voxel size is
+   still ≤ the target on every axis, preferring downsampling — or the finest stored level,
+   upsampled, if the target is finer than anything on disk. An axis already coarser than the
+   target at the finest level (the z of a 4×4×40 nm store asked for 8 nm) may stay as coarse as it
+   is there, so such a store reads its 8×8×40 level rather than shrinking 4×4 down;
+3. reads `ceil(patch_size × target_resolution / effective_level_voxel_size)` voxels centered on
+   that coordinate and resamples them to `patch_size` — trilinear for images, nearest for labels.
+
+Every crop thus holds the same voxel count while covering a wider physical extent at coarser scales.
+
+### Effective voxel sizes
+
+Every resolution here is an **effective** voxel size: the size of one voxel in the specimen, not in
+the microscope. With `exp_factor: F` it is the stored `coordinateTransformations` scale divided by
+`F` — a 4× expanded sample imaged at 200 nm holds 50 nm of biology per voxel. `exp_factor` defaults
+to `1.0`, so stored and effective sizes are identical for unexpanded data.
+
+Set `exp_factor` only for stores whose OME metadata lacks the correction. A multiscale-level (outer)
+`coordinateTransformations` scale is applied automatically, and would otherwise count twice.
+
+Level selection, read extents, `pixel_size` and `meta["resolutions"]` are all in effective units,
+which is what lets one `resolutions` list mix expanded and unexpanded volumes. `bounding_box` and
+`meta["coordinate"]` are level-0 voxel *indices*, so `exp_factor` does not affect them.
 
 ### Random resolution sampling
 
