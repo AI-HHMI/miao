@@ -558,11 +558,11 @@ dimensions are picked up automatically when present. Unknown keys are rejected, 
 | Field | Default | Description |
 |---|---|---|
 | `name` | — | Unique name for the volume |
-| `path` | — | Path to the OME-NGFF zarr container (an N5 container, or the directory holding precomputed volumes). It may also be a URL — see [Reading from a bucket](#reading-from-a-bucket) |
+| `path` | — | Path to the volume. It may be local path or a URL — see [Reading from a remote bucket](#reading-from-a-remote-bucket) |
 | `image_key` | — | Group key within the zarr for image data |
 | `label_key` | `None` | Optional group key for labels in the same zarr |
 | `label_fill` | `None` | Set this (e.g. `-1`) to sample patches larger than the label array: the image is read around the labels, and label voxels outside the label array take this value. The patch center always lies inside the label array, and `bounding_box` still confines the read.  When unset (default), every patch must fit inside the label array |
-| `format` | — | How the volume is stored: `"zarr2"`, `"zarr3"`, `"n5"` or `"precomputed"`. Required. For the last two, see [N5 and Neuroglancer precomputed stores](#n5-and-neuroglancer-precomputed-stores) |
+| `format` | — | Storage format: `"zarr2"`, `"zarr3"`, `"n5"` or `"precomputed"`. Required. For the last two, see [N5 and Neuroglancer precomputed stores](#n5-and-neuroglancer-precomputed-stores) |
 | `weight` | `1.0` | Sampling weight; multiplies the size term, so `p ∝ weight * size ** size_weighting_exponent` |
 | `exp_factor` | `1.0` | Divides the zarr's metadata voxel size to give the effective one, before level selection — see [Effective voxel sizes](#effective-voxel-sizes) |
 | `resolutions` / `resolution_sampling` | — | Per-volume override of the global setting; set at most one |
