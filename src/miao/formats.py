@@ -27,24 +27,21 @@ downsampled level then sit half a voxel further in than level 0's, so level k's 
 (voxel_k - voxel_0) / 2, plus its offset. Most lmd-v0.0.1 zarr stores record the same translation
 per level.
 
-**URLs.** For these two formats a volume's `path` may be a URL that tensorstore opens as a key-value
+**URLs.** In every format a volume's `path` may be a URL that tensorstore opens as a key-value
 store (`gs://bucket/dir`, `s3://bucket/dir`, `https://host/dir`, `file:///dir`) instead of a local
 path. miao then reads the metadata files through tensorstore too. A URL has no directory to list,
-so miao finds the levels of an N5 group by asking for `s0`, `s1`, ... in turn. Behind a URL a
-pyramid must therefore start at `s0` or `s1` and have no gaps. OME-NGFF zarr is read from local
-paths only.
+so miao finds the levels of an N5 group by asking for `s0`, `s1`, ... in turn. Behind a URL an N5
+pyramid must therefore start at `s0` or `s1` and have no gaps.
 """
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
 import numpy as np
-import tensorstore as ts
 
-from miao.store import is_url, join_path
+from miao.store import is_url, join_path, read_json
 from miao.zarr_meta import OmeMetadata, ScaleMetadata, StoreFormat, read_ome_metadata
 
 _NM_PER_UNIT = {"nm": 1.0, "nanometer": 1.0, "nanometers": 1.0,
@@ -57,12 +54,9 @@ def read_metadata(
     store_format: StoreFormat,
     requested_scales: list[int] | None = None,
 ) -> OmeMetadata:
-    """Pyramid metadata for the multiscale group (N5) or volume (precomputed) at path/group_key."""
+    """Pyramid metadata for the multiscale group (zarr, N5) or volume (precomputed) at
+    path/group_key. `path` is a local path or a URL."""
     if store_format in ("zarr2", "zarr3"):
-        if is_url(path):
-            raise ValueError(
-                f"{path}: a URL path is read for `format: n5` and `format: precomputed` only; "
-                "an OME-NGFF zarr store must be a local path")
         return read_ome_metadata(path, group_key, store_format, requested_scales)
     if store_format == "n5":
         return read_n5_metadata(path, group_key, requested_scales)
@@ -73,12 +67,7 @@ def read_metadata(
 
 def _json(path: str | Path) -> dict:
     """The JSON file at a local path or a URL; {} when there is no such file."""
-    if is_url(path):
-        directory, _, name = path.rpartition("/")
-        found = ts.KvStore.open(directory + "/").result().read(name).result()
-        return json.loads(found.value) if found.state == "value" else {}
-    path = Path(path)
-    return json.loads(path.read_text()) if path.is_file() else {}
+    return read_json(path) or {}
 
 
 def _space_axes(names: list[str]) -> list[dict]:

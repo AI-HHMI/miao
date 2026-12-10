@@ -152,9 +152,9 @@ several channels it is axis `c`.
 It therefore places level k at half the difference between its voxel size and level 0's, plus the
 level's offset. Most OME-NGFF pyramids record the same per-level translation.
 
-#### Reading from a bucket
+### Reading from a bucket
 
-For these two formats `path` may be a URL that tensorstore opens itself: `gs://bucket/dir`,
+In every format a volume's `path` may be a URL that tensorstore opens itself: `gs://bucket/dir`,
 `s3://bucket/dir`, `https://host/dir` or `file:///dir`. A volume is then read straight from the
 bucket, and one config can mix such volumes with local ones:
 
@@ -175,12 +175,11 @@ volumes:
 - Nothing is written to disk. A window is downloaded each time it is read; each worker's cache
   (1 GB by default) keeps the most recent data in memory.
 - A URL has no directory to list, so the levels of an N5 group are found by asking for `s0`, `s1`,
-  ... in turn. Behind a URL a pyramid must start at `s0` or `s1` and have no gaps.
-- OME-NGFF zarr is read from local paths only.
+  ... in turn. Behind a URL an N5 pyramid must start at `s0` or `s1` and have no gaps.
 - For a public S3 bucket, `https://<bucket>.s3.amazonaws.com/dir` opens faster than
   `s3://<bucket>/dir`, which first looks for AWS credentials.
 
-#### Tensorstore settings
+### Tensorstore settings
 
 `tensorstore_context` holds settings for the tensorstore context each worker reads through, in
 tensorstore's own names. miao sets two of them unless the config does: a 1 GB cache per worker and
@@ -570,7 +569,7 @@ dimensions are picked up automatically when present. Unknown keys are rejected, 
 | Field | Default | Description |
 |---|---|---|
 | `name` | — | Unique name for the volume |
-| `path` | — | Path to the OME-NGFF zarr container (an N5 container, or the directory holding precomputed volumes). For N5 and precomputed it may be a URL — see [Reading from a bucket](#reading-from-a-bucket) |
+| `path` | — | Path to the OME-NGFF zarr container (an N5 container, or the directory holding precomputed volumes). It may also be a URL — see [Reading from a bucket](#reading-from-a-bucket) |
 | `image_key` | — | Group key within the zarr for image data |
 | `label_key` | `None` | Optional group key for labels in the same zarr |
 | `label_fill` | `None` | Set this (e.g. `-1`) to sample patches larger than the label array: the image is read around the labels, and label voxels outside the label array take this value. The patch center always lies inside the label array, and `bounding_box` still confines the read.  When unset (default), every patch must fit inside the label array |

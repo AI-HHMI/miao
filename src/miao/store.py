@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import tensorstore as ts
 
-from miao.zarr_meta import StoreFormat
+if TYPE_CHECKING:  # zarr_meta imports this module, so the name is imported for annotations only
+    from miao.zarr_meta import StoreFormat
 
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
 
@@ -32,6 +35,16 @@ def _kvstore(directory: str | Path) -> dict | str:
     if is_url(directory):
         return directory.rstrip("/") + "/"
     return {"driver": "file", "path": str(directory)}
+
+
+def read_json(path: str | Path) -> dict | None:
+    """The JSON file at a local path or a URL; None when there is no such file."""
+    if is_url(path):
+        directory, _, name = path.rpartition("/")
+        found = ts.KvStore.open(directory + "/").result().read(name).result()
+        return json.loads(found.value) if found.state == "value" else None
+    path = Path(path)
+    return json.loads(path.read_text()) if path.is_file() else None
 
 
 # What miao sets in every context unless `MiaoConfig.tensorstore_context` does: each worker's

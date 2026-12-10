@@ -123,8 +123,8 @@ class VolumeConfig(BaseModel):
     name: str
     path: str
     image_key: str
-    # How the volume is stored. "precomputed" is Neuroglancer precomputed. For "n5" and
-    # "precomputed", `path` may be a URL such as gs://bucket/dir instead of a local path.
+    # How the volume is stored. "precomputed" is Neuroglancer precomputed. In every format `path`
+    # may be a URL such as gs://bucket/dir instead of a local path.
     format: Literal["zarr2", "zarr3", "n5", "precomputed"]
     # Optional per-volume override of the global MiaoConfig.resolutions. Each inner list is the
     # desired output voxel size per spatial axis (physical units, same unit as the zarr's OME

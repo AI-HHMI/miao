@@ -1,8 +1,8 @@
 """N5 and Neuroglancer precomputed stores read like OME-NGFF zarr (miao.formats).
 
-One pyramid -- an image and its labels -- is written as OME-NGFF zarr, as N5 in each of the three
-metadata conventions found on the Janelia cluster, and as precomputed. Every copy must give miao
-the same levels and the same patches as the zarr one.
+One pyramid -- an image and its labels -- is written as OME-NGFF zarr (zarr2, the reference, and
+zarr3), as N5 in each of the three metadata conventions found on the Janelia cluster, and as
+precomputed. Every copy must give miao the same levels and the same patches as the zarr2 one.
 """
 
 from __future__ import annotations
@@ -54,6 +54,33 @@ def _zarr(root: Path, imgs=IMGS, base_translation=None) -> dict:
             data_fn=lambda shape, level, a=arrays: a[level],
         )
     return {"path": str(root), "image_key": "raw", "format": "zarr2", "label_key": "labels/seg"}
+
+
+def _zarr3(root: Path) -> dict:
+    """The pyramid as OME-NGFF 0.5: zarr3 arrays `0`, `1`, ... in a group whose zarr.json holds the
+    multiscales, with the per-level translations that `_zarr` writes."""
+    for key, arrays in (("raw", IMGS), ("labels/seg", LBLS)):
+        datasets = []
+        for k, data in enumerate(arrays):
+            store = ts.open(
+                {"driver": "zarr3", "kvstore": {"driver": "file", "path": str(root / key / str(k))},
+                 "metadata": {"shape": list(data.shape), "data_type": str(data.dtype),
+                              "chunk_grid": {"name": "regular",
+                                             "configuration": {"chunk_shape": [16, 16, 16]}}}},
+                create=True, delete_existing=True,
+            ).result()
+            store[...] = data
+            voxel = [v * 2**k for v in VOXEL]
+            transforms: list[dict] = [{"type": "scale", "scale": voxel}]
+            if k:
+                transforms.append({"type": "translation",
+                                   "translation": [(v - v0) / 2 for v, v0 in zip(voxel, VOXEL)]})
+            datasets.append({"path": str(k), "coordinateTransformations": transforms})
+        (root / key / "zarr.json").write_text(json.dumps({
+            "zarr_format": 3, "node_type": "group",
+            "attributes": {"ome": {"version": "0.5",
+                                   "multiscales": [{"axes": XYZ_NM, "datasets": datasets}]}}}))
+    return {"path": str(root), "image_key": "raw", "format": "zarr3", "label_key": "labels/seg"}
 
 
 def _n5_array(path: Path, data: np.ndarray, attrs: dict) -> None:
@@ -127,14 +154,14 @@ def _precomputed(root: Path, offset=(0, 0, 0), channels: list[list[np.ndarray]] 
 @pytest.fixture(scope="module")
 def stores(tmp_path_factory) -> dict:
     base = tmp_path_factory.mktemp("formats")
-    out = {"zarr": _zarr(base / "ref.zarr")}
+    out = {"zarr": _zarr(base / "ref.zarr"), "zarr3": _zarr3(base / "ref3.zarr")}
     for convention in N5_CONVENTIONS:
         out[f"n5-{convention}"] = _n5(base / f"{convention}.n5", convention)
     out["precomputed"] = _precomputed(base / "precomputed")
     return out
 
 
-COPIES = [*(f"n5-{c}" for c in N5_CONVENTIONS), "precomputed"]
+COPIES = ["zarr3", *(f"n5-{c}" for c in N5_CONVENTIONS), "precomputed"]
 
 
 def _meta(entry: dict, key: str):
@@ -289,13 +316,16 @@ def test_urls_and_local_paths_are_told_apart():
     assert join_path("/nrs/lab", "raw", "") == Path("/nrs/lab/raw")
 
 
-@pytest.mark.parametrize("copy", COPIES)
+URL_COPIES = ["zarr", *COPIES]  # every format, the zarr2 reference included
+
+
+@pytest.mark.parametrize("copy", URL_COPIES)
 @pytest.mark.parametrize("key", ["image_key", "label_key"])
 def test_url_levels_match_local(stores, copy, key):
     assert _meta(_url(stores[copy]), key) == _meta(stores[copy], key)
 
 
-@pytest.mark.parametrize("copy", COPIES)
+@pytest.mark.parametrize("copy", URL_COPIES)
 @pytest.mark.parametrize("settings", [
     {"resolutions": [[8, 8, 8]]},
     {"resolutions": [[8, 8, 8], [16, 16, 16]]},
@@ -345,14 +375,10 @@ def test_url_without_a_store_is_refused(tmp_path):
         read_metadata(tmp_path.as_uri(), "missing.n5", "n5")
     with pytest.raises(ValueError, match="No Neuroglancer precomputed"):
         read_metadata(tmp_path.as_uri(), "missing", "precomputed")
-
-
-def test_url_zarr_is_refused(stores):
-    """OME-NGFF zarr is read from local paths only, and a URL says so instead of failing later."""
-    with pytest.raises(ValueError, match="URL path is read for"):
-        read_metadata(Path(stores["zarr"]["path"]).as_uri(), "raw", "zarr2")
-    with pytest.raises(ValueError, match="URL path is read for"):
-        _dataset(_url(stores["zarr"]), resolutions=[[8, 8, 8]])
+    with pytest.raises(FileNotFoundError, match="No .zattrs found"):
+        read_metadata(tmp_path.as_uri(), "missing.zarr", "zarr2")
+    with pytest.raises(FileNotFoundError, match="No zarr.json found"):
+        read_metadata(tmp_path.as_uri(), "missing.zarr", "zarr3")
 
 
 # --- tensorstore context settings -------------------------------------------------------------------
