@@ -2,7 +2,7 @@
 
 [![PyPI version](https://badge.fury.io/py/miao-io.svg)](https://pypi.org/project/miao-io/)
 
-Scalable PyTorch data loaders for OME-NGFF zarr, n5 and precomputed datasets, powered by TensorStore.
+Scalable PyTorch data loaders for OME-NGFF `zarr`, `n5` and `precomputed` datasets stored locally or on remote buckets.
 
 ## Installation
 
@@ -27,7 +27,7 @@ volumes:
     image_key: volumes/raw
     format: n5
 
-  - name: male_cns                 # Neuroglancer precomputed, read straight from a public bucket
+  - name: male_cns                 # neuroglancer precomputed, read straight from a public bucket
     path: gs://flyem-male-cns
     image_key: em/em-clahe-jpeg
     format: precomputed
@@ -50,12 +50,11 @@ for batch in loader:
     img = batch["img"]   # batch["label"] holds the labels when the volumes have a `label_key`
 ```
 
-The three volumes are stored in three formats, and the third is read straight from a public
-bucket. [Data sources](#data-sources) describes the formats and bucket URLs.
+In the example above, the volumes are stored in three different formats and the third volume is read straight from a public bucket. [Data sources](#data-sources) describes the formats and bucket URLs in more detail.
 
-Runnable notebooks live in [`examples/`](examples/).
+[`examples/`](examples/) folder contains runnable Python notebooks.
 
-## Load and Save Configs
+## Load and save configs
 
 ```python
 ## save a modified version of a config
@@ -83,10 +82,11 @@ order.
 
 ## Data sources
 
-miao reads every volume through tensorstore, from local disk or from a bucket. A volume's `format`
-says how it is stored.
+`miao` reads every volume through [TensorStore](https://github.com/google/tensorstore) from local disk or from a remote bucket.
 
 ### Formats
+
+`miao` currently supports the following storage formats:
 
 | `format` | `path` | `image_key` | Voxel sizes come from |
 |---|---|---|---|
@@ -98,28 +98,10 @@ says how it is stored.
 
 ### N5 and Neuroglancer precomputed stores
 
-A volume can also be an N5 multiscale group or a Neuroglancer precomputed volume. miao reads both
-through tensorstore, like zarr. The volume's `format` says which one it is:
+`n5` and `precomputed` do not record voxel sizes the way OME-NGFF `zarr` does. `miao` therefore reads them the way the
+tools that write these formats do:
 
-```yaml
-volumes:
-  - name: fafb
-    path: /data/fafb_v14.n5
-    image_key: volumes/raw           # the multiscale group that holds s0, s1, ...
-    format: n5
-  - name: optic_lobe
-    path: /data/optic-lobe           # the directory that holds both volumes
-    image_key: grayscale             # a precomputed volume: a directory with an `info` file
-    label_key: segmentation
-    format: precomputed
-```
-
-Everything else works as it does for zarr: level choice, `bounding_box`, labels and resampling.
-
-Neither format records voxel sizes the way OME-NGFF does. miao therefore reads them the way the
-tools that write these formats do. All sizes are in nm.
-
-**N5.** A level's voxel size is a base voxel size times the level's downsampling factors.
+**N5:** A level's voxel size is a base voxel size times the level's downsampling factors.
 
 - The base is the group's `pixelResolution` (written by n5-viewer and render) or `resolution`. If
   the group has neither, miao uses the first level's.
@@ -131,34 +113,21 @@ tools that write these formats do. All sizes are in nm.
 - A `pixelResolution` given in micrometers is converted. Sizes without a unit are read as nm.
 - A pyramid may start at `s1`.
 - The dimensions are x, y, z in the order N5 lists them, unless the group names them in `axes`.
-- miao refuses a level with a non-zero `offset`.
+- `miao` refuses a level with a non-zero `offset`.
 
-**Precomputed.** Each level's `resolution`, `size` and `voxel_offset` come from the volume's `info`
-file. The axes are x, y, z. miao drops the channel dimension when there is one channel. With
+**Precomputed:** Each level's `resolution`, `size` and `voxel_offset` come from the volume's `info`
+file. The axes are x, y, z. `miao` drops the channel dimension when there is one channel. With
 several channels it is axis `c`.
 
-**Position of the levels.** miao assumes that both kinds of pyramid were built by block averaging.
+**Position of the levels:** `miao` assumes that both kinds of pyramid were built by block averaging.
 It therefore places level k at half the difference between its voxel size and level 0's, plus the
 level's offset. Most OME-NGFF pyramids record the same per-level translation.
 
-### Reading from a bucket
+### Reading from a remote bucket
 
-In every format a volume's `path` may be a URL that tensorstore opens itself: `gs://bucket/dir`,
+A volume's `path` can be a bucket URL: *e.g.* `gs://bucket/dir`,
 `s3://bucket/dir`, `https://host/dir` or `file:///dir`. A volume is then read straight from the
-bucket, and one config can mix such volumes with local ones:
-
-```yaml
-volumes:
-  - name: optic_lobe                 # local
-    path: /data/optic-lobe
-    image_key: grayscale
-    format: precomputed
-  - name: male_cns                   # in a public bucket
-    path: gs://flyem-male-cns
-    image_key: em/em-clahe-jpeg
-    label_key: v1.0/segmentation
-    format: precomputed
-```
+bucket and a config can mix such volumes with local ones. A few quick notes on reading data from remote buckets:
 
 - A public bucket is read without credentials.
 - Nothing is written to disk. A window is downloaded each time it is read; each worker's cache
@@ -168,10 +137,10 @@ volumes:
 - For a public S3 bucket, `https://<bucket>.s3.amazonaws.com/dir` opens faster than
   `s3://<bucket>/dir`, which first looks for AWS credentials.
 
-### Tensorstore settings
+### TensorStore settings
 
-`tensorstore_context` holds settings for the tensorstore context each worker reads through, in
-tensorstore's own names. miao sets two of them unless the config does: a 1 GB cache per worker and
+`tensorstore_context` holds settings for the TensorStore context each worker reads through, using
+TensorStore's own names. `miao` sets two of them unless the config does: a 1 GB cache per worker and
 64 concurrent file reads.
 
 ```yaml
@@ -180,16 +149,13 @@ tensorstore_context:
   file_io_concurrency: {limit: 16}               # file reads at once: 16 instead of 64
   gcs_request_retries: {max_retries: 680}        # gs:// paths: retry for about 6 hours
   http_request_retries: {max_retries: 680}       # http:// and https:// paths: the same
+  s3_request_retries: {max_retries: 680}         # s3:// paths: the same
 ```
 
-- By default tensorstore retries a failed bucket request 32 times, which takes about 15 minutes,
-  and then the read raises. `s3://` paths have `s3_request_retries`.
-- tensorstore is silent while it retries. So a worker that has waited 30 s for a read says so on
-  stderr, and again each time the wait has doubled:
-  `[miao] still waiting for a read from volume <name> (<path>) after 30 s`.
+- By default, TensorStore retries a failed bucket request 32 times, which takes about 15 minutes and then the read errors out.
 - `gcs_request_concurrency`, `http_request_concurrency` and `s3_request_concurrency` (`{limit: n}`)
   cap the requests a worker has open at once, 32 by default.
-- A misspelled or invalid setting is refused when the config loads. So are tensorstore's rate
+- A misspelled or invalid setting is refused when the config loads. So are TensorStore's rate
   limiters, which it ignores for a store opened from a URL.
 
 ## Resolutions
