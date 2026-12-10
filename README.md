@@ -50,7 +50,7 @@ for batch in loader:
     img = batch["img"]   # batch["label"] holds the labels when the volumes have a `label_key`
 ```
 
-In the example above, the volumes are stored in three different formats and the third volume is read straight from a public bucket. [Data sources](#data-sources) describes the formats and bucket URLs in more detail.
+In the example above, the volumes are stored in three different formats and the third volume is read straight from a public bucket. [Data sources](#data-sources) section describes the formats and bucket URLs in more detail.
 
 [`examples/`](examples/) folder contains runnable Python notebooks.
 
@@ -125,9 +125,9 @@ level's offset. Most OME-NGFF pyramids record the same per-level translation.
 
 ### Reading from a remote bucket
 
-A volume's `path` can be a bucket URL: *e.g.* `gs://bucket/dir`,
-`s3://bucket/dir`, `https://host/dir` or `file:///dir`. A volume is then read straight from the
-bucket and a config can mix such volumes with local ones. A few quick notes on reading data from remote buckets:
+A volume's `path` can be a bucket URL: *e.g.* `gs://bucket/dir`, `s3://bucket/dir`, `https://host/dir` or `file:///dir`. 
+The volume is then read straight from the bucket. A config can mix such volumes with local ones, as in the example above. 
+A few quick notes on reading data from remote buckets:
 
 - A public bucket is read without credentials.
 - Nothing is written to disk. A window is downloaded each time it is read; each worker's cache
