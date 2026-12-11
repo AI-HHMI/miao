@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -13,6 +14,38 @@ if TYPE_CHECKING:  # zarr_meta imports this module, so the name is imported for 
     from miao.zarr_meta import StoreFormat
 
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
+
+# The process that has read through tensorstore. Its first read starts threads, and from then on
+# tensorstore aborts any process forked from it ("fork() use detected") at the child's own first
+# read. A forked child inherits this value; a spawned or forkserver child imports miao afresh.
+_io_pid: int | None = None
+
+
+class ForkedProcessError(RuntimeError):
+    """miao was asked to read in a process forked from one that had already read through
+    tensorstore, which tensorstore would abort."""
+
+
+def check_not_forked() -> None:
+    """Refuse, with an error that says what to change, a read that tensorstore would abort, and
+    otherwise note that this process reads through tensorstore. Call it before tensorstore I/O."""
+    global _io_pid
+    pid = os.getpid()
+    if _io_pid is not None and _io_pid != pid:
+        raise ForkedProcessError(
+            f"miao cannot read in this process (pid {pid}): it was forked from a process (pid "
+            f"{_io_pid}) that had already read data through tensorstore, and tensorstore aborts "
+            "such a process at its first read (\"fork() use detected\").\n\n"
+            "This is most likely a torch DataLoader with num_workers > 0, whose workers start "
+            "by fork on Linux unless told otherwise. Start them with forkserver instead:\n\n"
+            "    loader = DataLoader(dataset, num_workers=8, multiprocessing_context=\"forkserver\",\n"
+            "                        persistent_workers=True)  # keep workers and their caches\n\n"
+            "or with \"spawn\" where forkserver is unavailable (Windows). Either way a worker "
+            "imports the main module again, so run a script's top-level code "
+            "under `if __name__ == \"__main__\":`, and in a notebook define any function the "
+            "workers need (an augment_fn, a collate_fn) in a .py module. Or keep num_workers=0, "
+            "which reads in the main process.")
+    _io_pid = pid
 
 
 def is_url(path: str | Path) -> bool:
@@ -40,6 +73,7 @@ def _kvstore(directory: str | Path) -> dict | str:
 def read_json(path: str | Path) -> dict | None:
     """The JSON file at a local path or a URL; None when there is no such file."""
     if is_url(path):
+        check_not_forked()
         directory, _, name = path.rpartition("/")
         found = ts.KvStore.open(directory + "/").result().read(name).result()
         return json.loads(found.value) if found.state == "value" else None
@@ -100,6 +134,7 @@ def open_store(
     if context is not None:
         kwargs["context"] = context
 
+    check_not_forked()
     store = ts.open(spec, **kwargs).result()
     if store_format == "precomputed":
         # Its domain starts at the level's voxel_offset, and it always has a channel dimension;

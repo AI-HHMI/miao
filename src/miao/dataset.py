@@ -21,7 +21,7 @@ from miao.axes import (
 )
 from miao.config import AugmentFnConfig, MiaoConfig, ResolutionSampling, VolumeConfig
 from miao.formats import read_metadata
-from miao.store import create_context, join_path, open_store
+from miao.store import check_not_forked, create_context, join_path, open_store
 from miao.zarr_meta import OmeMetadata, fix_axes
 
 
@@ -1184,6 +1184,8 @@ class VolumeDataset(torch.utils.data.Dataset):
 
     def _get_stores(self) -> dict:
         """Lazily create tensorstore handles for the current worker."""
+        # Before the cache: a forked worker inherits the handles the parent opened for worker 0.
+        check_not_forked()
         worker_id = self._get_worker_id()
         if worker_id not in self._worker_stores:
             ctx = create_context(self.config.tensorstore_context)

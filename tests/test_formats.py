@@ -8,6 +8,8 @@ precomputed. Every copy must give miao the same levels and the same patches as t
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 from pathlib import Path
 
 import numpy as np
@@ -15,13 +17,15 @@ import pytest
 import tensorstore as ts
 import yaml
 from pydantic import ValidationError
+from torch.utils.data import DataLoader
 
 from conftest import _create_ome_ngff_zarr2
 
+import miao.store
 from miao.config import MiaoConfig, VolumeConfig
 from miao.dataset import VolumeDataset
 from miao.formats import read_metadata
-from miao.store import create_context, is_url, join_path, open_store
+from miao.store import ForkedProcessError, create_context, is_url, join_path, open_store
 
 SHAPE = (64, 64, 48)  # level 0, x y z
 VOXEL = [8.0, 8.0, 8.0]  # nm
@@ -379,6 +383,31 @@ def test_url_without_a_store_is_refused(tmp_path):
         read_metadata(tmp_path.as_uri(), "missing.zarr", "zarr2")
     with pytest.raises(FileNotFoundError, match="No zarr.json found"):
         read_metadata(tmp_path.as_uri(), "missing.zarr", "zarr3")
+
+
+# --- forked processes ------------------------------------------------------------------------------
+# tensorstore aborts a process forked from one that has read through it, at the child's first read.
+# miao refuses that read first, with an error that says how to start DataLoader workers instead.
+
+
+def test_a_read_in_a_forked_process_is_refused_with_what_to_do(stores, monkeypatch):
+    url = _url(stores["precomputed"])
+    monkeypatch.setattr(miao.store, "_io_pid", os.getpid() + 1)  # as if forked from that process
+    with pytest.raises(ForkedProcessError, match='multiprocessing_context="forkserver"'):
+        read_metadata(url["path"], "raw", "precomputed")
+    with pytest.raises(ForkedProcessError, match="with forkserver instead"):
+        open_store(join_path(url["path"], "raw", "8_8_8"), "precomputed")
+    # Local precomputed and N5 metadata are plain files, read without tensorstore.
+    assert _meta(stores["precomputed"], "image_key") is not None
+
+
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="no fork")
+def test_forked_dataloader_workers_fail_with_what_to_do(stores):
+    ds = _dataset(_url(stores["precomputed"]), resolutions=[[8, 8, 8]])
+    ds[0]  # the parent reads, and caches handles a forked worker 0 would inherit
+    loader = DataLoader(ds, batch_size=1, num_workers=1, multiprocessing_context="fork")
+    with pytest.raises(ForkedProcessError, match="with forkserver instead"):
+        next(iter(loader))
 
 
 # --- tensorstore context settings -------------------------------------------------------------------
