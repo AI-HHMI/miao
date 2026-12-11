@@ -2,7 +2,7 @@
 
 [![PyPI version](https://badge.fury.io/py/miao-io.svg)](https://pypi.org/project/miao-io/)
 
-Scalable PyTorch data loaders for OME-NGFF zarr, n5 and precomputed datasets, powered by TensorStore.
+Scalable PyTorch data loaders for OME-NGFF `zarr`, `n5`, and `precomputed` datasets stored locally or on remote buckets.
 
 ## Installation
 
@@ -15,18 +15,23 @@ pip install miao-io
 ```yaml
 # config.yaml
 volumes:
-  - name: sample_a
+  - name: sample_a                 # OME-NGFF zarr on local disk
     path: /data/sample_A.zarr
     image_key: raw
-    label_key: labels/seg      # optional
-    format: zarr2              # zarr2, zarr3, n5 or precomputed
-    weight: 0.5                # optional
+    format: zarr2                  # zarr2, zarr3, n5 or precomputed
+    weight: 0.5                    # optional
+    # label_key: labels/seg        # optional; set it on every volume or on none
 
-  - name: sample_b
-    path: /data/sample_B.zarr
-    image_key: predictions
-    format: zarr3
-    weight: 0.5
+  - name: sample_b                 # N5 on local disk
+    path: /data/sample_B.n5
+    image_key: volumes/raw
+    format: n5
+
+  - name: male_cns                 # neuroglancer precomputed, read straight from a public bucket
+    path: gs://flyem-male-cns
+    image_key: em/em-clahe-jpeg
+    format: precomputed
+    bounding_box: [[12032, 86272], [12544, 44800], [19712, 39424]]   # optional: a box around the tissue
 
 resolutions: [[8, 8, 8], [16, 16, 16], [32, 32, 32]]   # output voxel size per scale
 output_axes: lcxyz
@@ -42,12 +47,14 @@ dataset = VolumeDataset(load_config("config.yaml"))
 loader = DataLoader(dataset, batch_size=4, shuffle=True)
 
 for batch in loader:
-    img, label = batch["img"], batch["label"]
+    img = batch["img"]   # batch["label"] holds the labels when the volumes have a `label_key`
 ```
 
-Runnable notebooks live in [`examples/`](examples/).
+In the example above, the volumes are stored in three different formats and the third volume is read straight from a public bucket. [Data sources](#data-sources) section describes the formats and bucket URLs in more detail.
 
-## Load and Save Configs
+[`examples/`](examples/) folder contains runnable Python notebooks.
+
+## Load and save configs
 
 ```python
 ## save a modified version of a config
@@ -72,6 +79,84 @@ as `(B, L, C, Z, Y, X)`. `L` is the number of scales, `Nd` the number of spatial
 
 Spatial entries of `bbox`, `pixel_size` and every `meta` field are in `output_axes` spatial
 order.
+
+## Data sources
+
+`miao` reads every volume through [TensorStore](https://github.com/google/tensorstore) from local disk or from a remote bucket.
+
+### Formats
+
+`miao` currently supports the following storage formats:
+
+| `format` | `path` | `image_key` | Voxel sizes come from |
+|---|---|---|---|
+| `zarr2`, `zarr3` | The zarr container | The OME-NGFF multiscale group | The group's `multiscales` metadata |
+| `n5` | The N5 container | The group that holds `s0`, `s1`, ... | The N5 attributes, by the rules below |
+| `precomputed` | The directory that holds the volumes | A volume: a directory with an `info` file | The volume's `info` file |
+
+`label_key` names a volume's labels in the same way as `image_key` names its image.
+
+### N5 and Neuroglancer precomputed stores
+
+`n5` and `precomputed` do not record voxel sizes the way OME-NGFF `zarr` does. `miao` therefore reads them the way the
+tools that write these formats do:
+
+**N5:** A level's voxel size is a base voxel size times the level's downsampling factors.
+
+- The base is the group's `pixelResolution` (written by n5-viewer and render) or `resolution`. If
+  the group has neither, miao uses the first level's.
+- The factors are the level's `downsamplingFactors`. If the level has none, miao uses the group's
+  `scales` entry for that level.
+- If a level has no factors, miao uses the level's own `resolution`.
+- If a level has both a `resolution` and factors, the two must agree. Otherwise miao raises an
+  error.
+- A `pixelResolution` given in micrometers is converted. Sizes without a unit are read as nm.
+- A pyramid may start at `s1`.
+- The dimensions are x, y, z in the order N5 lists them, unless the group names them in `axes`.
+- `miao` refuses a level with a non-zero `offset`.
+
+**Precomputed:** Each level's `resolution`, `size` and `voxel_offset` come from the volume's `info`
+file. The axes are x, y, z. `miao` drops the channel dimension when there is one channel. With
+several channels it is axis `c`.
+
+**Position of the levels:** `miao` assumes that both kinds of pyramid were built by block averaging.
+It therefore places level k at half the difference between its voxel size and level 0's, plus the
+level's offset. Most OME-NGFF pyramids record the same per-level translation.
+
+### Reading from a remote bucket
+
+A volume's `path` can be a bucket URL: *e.g.* `gs://bucket/dir`, `s3://bucket/dir`, `https://host/dir` or `file:///dir`. 
+The volume is then read straight from the bucket. A config can mix such volumes with local ones, as in the example above. 
+A few quick notes on reading data from remote buckets:
+
+- A public bucket is read without credentials.
+- Nothing is written to disk. A window is downloaded each time it is read; each worker's cache
+  (1 GB by default) keeps the most recent data in memory.
+- A URL has no directory to list, so the levels of an N5 group are found by asking for `s0`, `s1`,
+  ... in turn. Behind a URL an N5 pyramid must start at `s0` or `s1` and have no gaps.
+- For a public S3 bucket, `https://<bucket>.s3.amazonaws.com/dir` opens faster than
+  `s3://<bucket>/dir`, which first looks for AWS credentials.
+
+### TensorStore settings
+
+`tensorstore_context` holds settings for the TensorStore context each worker reads through, using
+TensorStore's own names. `miao` sets two of them unless the config does: a 1 GB cache per worker and
+64 concurrent file reads.
+
+```yaml
+tensorstore_context:
+  cache_pool: {total_bytes_limit: 2147483648}    # each worker's cache: 2 GB instead of 1 GB
+  file_io_concurrency: {limit: 16}               # file reads at once: 16 instead of 64
+  gcs_request_retries: {max_retries: 680}        # gs:// paths: retry for about 6 hours
+  http_request_retries: {max_retries: 680}       # http:// and https:// paths: the same
+  s3_request_retries: {max_retries: 680}         # s3:// paths: the same
+```
+
+- By default, TensorStore retries a failed bucket request 32 times, which takes about 15 minutes and then the read errors out.
+- `gcs_request_concurrency`, `http_request_concurrency` and `s3_request_concurrency` (`{limit: n}`)
+  cap the requests a worker has open at once, 32 by default.
+- A misspelled or invalid setting is refused when the config loads. So are TensorStore's rate
+  limiters, which it ignores for a store opened from a URL.
 
 ## Resolutions
 
@@ -106,51 +191,6 @@ Set `exp_factor` only for stores whose OME metadata lacks the correction. A mult
 Level selection, read extents, `pixel_size` and `meta["resolutions"]` are all in effective units,
 which is what lets one `resolutions` list mix expanded and unexpanded volumes. `bounding_box` and
 `meta["coordinate"]` are level-0 voxel *indices*, so `exp_factor` does not affect them.
-
-### N5 and Neuroglancer precomputed stores
-
-A volume can also be an N5 multiscale group or a Neuroglancer precomputed volume. miao reads both
-through tensorstore, like zarr. The volume's `format` says which one it is:
-
-```yaml
-volumes:
-  - name: fafb
-    path: /data/fafb_v14.n5
-    image_key: volumes/raw           # the multiscale group that holds s0, s1, ...
-    format: n5
-  - name: optic_lobe
-    path: /data/optic-lobe           # the directory that holds both volumes
-    image_key: grayscale             # a precomputed volume: a directory with an `info` file
-    label_key: segmentation
-    format: precomputed
-```
-
-Everything else works as it does for zarr: level choice, `bounding_box`, labels and resampling.
-
-Neither format records voxel sizes the way OME-NGFF does. miao therefore reads them the way the
-tools that write these formats do. All sizes are in nm.
-
-**N5.** A level's voxel size is a base voxel size times the level's downsampling factors.
-
-- The base is the group's `pixelResolution` (written by n5-viewer and render) or `resolution`. If
-  the group has neither, miao uses the first level's.
-- The factors are the level's `downsamplingFactors`. If the level has none, miao uses the group's
-  `scales` entry for that level.
-- If a level has no factors, miao uses the level's own `resolution`.
-- If a level has both a `resolution` and factors, the two must agree. Otherwise miao raises an
-  error.
-- A `pixelResolution` given in micrometers is converted. Sizes without a unit are read as nm.
-- A pyramid may start at `s1`.
-- The dimensions are x, y, z in the order N5 lists them, unless the group names them in `axes`.
-- miao refuses a level with a non-zero `offset`.
-
-**Precomputed.** Each level's `resolution`, `size` and `voxel_offset` come from the volume's `info`
-file. The axes are x, y, z. miao drops the channel dimension when there is one channel. With
-several channels it is axis `c`.
-
-**Position of the levels.** miao assumes that both kinds of pyramid were built by block averaging.
-It therefore places level k at half the difference between its voxel size and level 0's, plus the
-level's offset. Most OME-NGFF pyramids record the same per-level translation.
 
 ### Random resolution sampling
 
@@ -509,8 +549,7 @@ dimensions are picked up automatically when present. Unknown keys are rejected, 
 | `chunk_aligned` | `false` | Keep random patches inside a single stored chunk, per axis where the chunk is at least patch-sized |
 | `bbox_mode` | `"absolute"` | `bbox` in world coords, or `"relative"` to the finest-level crop center |
 | `image_dtype` | `"float32"` | Output image dtype: `"float32"`, `"bfloat16"` or `"float16"` |
-| `cache_bytes` | `1 << 30` | TensorStore cache size in bytes (1 GB) |
-| `file_io_concurrency` | `64` | Concurrent TensorStore file reads |
+| `tensorstore_context` | `{}` | Settings for each worker's TensorStore context: its cache (1 GB by default), concurrent file reads (64 by default), how long to retry a bucket — see [Tensorstore settings](#tensorstore-settings) |
 | `augment_fn` | — | Dotted path to an `augment_fn`, or `{factory, kwargs}` — see [Augmentation](#augmentation) |
 | `defer_image_ops` | `false` | Defers image ops, like resampling and normalization, to the GPU — see [Moving all image processing to the GPU](#moving-all-image-processing-to-the-gpu) |
 
@@ -519,11 +558,11 @@ dimensions are picked up automatically when present. Unknown keys are rejected, 
 | Field | Default | Description |
 |---|---|---|
 | `name` | — | Unique name for the volume |
-| `path` | — | Path to the OME-NGFF zarr container (an N5 container, or the directory holding precomputed volumes) |
+| `path` | — | Path to the volume. It may be local path or a URL — see [Reading from a remote bucket](#reading-from-a-remote-bucket) |
 | `image_key` | — | Group key within the zarr for image data |
 | `label_key` | `None` | Optional group key for labels in the same zarr |
 | `label_fill` | `None` | Set this (e.g. `-1`) to sample patches larger than the label array: the image is read around the labels, and label voxels outside the label array take this value. The patch center always lies inside the label array, and `bounding_box` still confines the read.  When unset (default), every patch must fit inside the label array |
-| `format` | — | How the volume is stored: `"zarr2"`, `"zarr3"`, `"n5"` or `"precomputed"`. Required. For the last two, see [N5 and Neuroglancer precomputed stores](#n5-and-neuroglancer-precomputed-stores) |
+| `format` | — | Storage format: `"zarr2"`, `"zarr3"`, `"n5"` or `"precomputed"`. Required. For the last two, see [N5 and Neuroglancer precomputed stores](#n5-and-neuroglancer-precomputed-stores) |
 | `weight` | `1.0` | Sampling weight; multiplies the size term, so `p ∝ weight * size ** size_weighting_exponent` |
 | `exp_factor` | `1.0` | Divides the zarr's metadata voxel size to give the effective one, before level selection — see [Effective voxel sizes](#effective-voxel-sizes) |
 | `resolutions` / `resolution_sampling` | — | Per-volume override of the global setting; set at most one |
@@ -605,7 +644,8 @@ physical thickness all survive collation. Index a single scale out with `batch["
 
 - `samples_per_epoch` counts per sub-dataset, so `len(ConcatDataset)` is the sum of three. Set them
   unequally to bias the orientation mix.
-- Each `VolumeDataset` opens its own TensorStore cache per worker — divide `cache_bytes` by three.
+- Each `VolumeDataset` opens its own TensorStore cache per worker — set `cache_pool` in
+  `tensorstore_context` to a third of the size you want in total.
 - Both rotations are out, since they want a cubic `patch_size`. Flip and transpose the planes
   yourself.
 - Mixing labelled and unlabelled volumes breaks collation: an empty `label` will not stack against a

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import importlib
+import sys
 import warnings
 from dataclasses import dataclass, replace
-from pathlib import Path
 
 import numpy as np
 import tensorstore as ts
@@ -21,7 +21,7 @@ from miao.axes import (
 )
 from miao.config import AugmentFnConfig, MiaoConfig, ResolutionSampling, VolumeConfig
 from miao.formats import read_metadata
-from miao.store import create_context, open_store
+from miao.store import check_not_forked, create_context, join_path, open_store
 from miao.zarr_meta import OmeMetadata, fix_axes
 
 
@@ -410,6 +410,23 @@ def _resolve_augment_fn(spec: str | AugmentFnConfig):
         f"augment_fn(sample) -> sample, got {type(fn).__name__}"
     )
     return fn
+
+
+_FIRST_NOTICE = 30.0  # seconds a read may take before the worker says that it is waiting
+
+
+def _result(future: ts.Future, volume: VolumeConfig):
+    """The result of a read, waited for as long as it takes. A long wait is reported on stderr:
+    after 30 s and then each time it has doubled, so a run waiting for a bucket is not silent."""
+    waited, patience = 0.0, _FIRST_NOTICE
+    while True:
+        try:
+            return future.result(timeout=patience)
+        except TimeoutError:
+            waited += patience
+            patience = waited
+            print(f"[miao] still waiting for a read from volume {volume.name} ({volume.path}) "
+                  f"after {waited:g} s", file=sys.stderr, flush=True)
 
 
 class VolumeDataset(torch.utils.data.Dataset):
@@ -1167,13 +1184,15 @@ class VolumeDataset(torch.utils.data.Dataset):
 
     def _get_stores(self) -> dict:
         """Lazily create tensorstore handles for the current worker."""
+        # Before the cache: a forked worker inherits the handles the parent opened for worker 0.
+        check_not_forked()
         worker_id = self._get_worker_id()
         if worker_id not in self._worker_stores:
-            ctx = create_context(self.config.cache_bytes, self.config.file_io_concurrency)
+            ctx = create_context(self.config.tensorstore_context)
             stores: dict = {}
             for vol_info in self._volumes:
                 vol_name = vol_info.config.name
-                zarr_path = Path(vol_info.config.path)
+                zarr_path = vol_info.config.path  # a local path or a URL (miao.store.is_url)
                 store_fmt = vol_info.config.format
                 stores[vol_name] = {"img": {}, "label": {}}
 
@@ -1195,10 +1214,10 @@ class VolumeDataset(torch.utils.data.Dataset):
                     )
 
                 for level in img_levels:
-                    img_array_path = (
-                        zarr_path
-                        / vol_info.config.image_key
-                        / vol_info.image_meta.scales[level].path
+                    img_array_path = join_path(
+                        zarr_path,
+                        vol_info.config.image_key,
+                        vol_info.image_meta.scales[level].path,
                     )
                     stores[vol_name]["img"][level] = open_store(
                         img_array_path, store_fmt, ctx,
@@ -1207,10 +1226,10 @@ class VolumeDataset(torch.utils.data.Dataset):
 
                 if vol_info.config.label_key and vol_info.label_meta:
                     for level in lbl_levels:
-                        lbl_array_path = (
-                            zarr_path
-                            / vol_info.config.label_key
-                            / vol_info.label_meta.scales[level].path
+                        lbl_array_path = join_path(
+                            zarr_path,
+                            vol_info.config.label_key,
+                            vol_info.label_meta.scales[level].path,
                         )
                         stores[vol_name]["label"][level] = open_store(
                             lbl_array_path, store_fmt, ctx,
@@ -1602,11 +1621,11 @@ class VolumeDataset(torch.utils.data.Dataset):
                     lbl_pads.append(None)
                     lbl_lookups.append(None)
 
-        # Phase 2: Collect results (all reads already completed when batch exited)
+        # Phase 2: Collect results (the reads were issued when the batch exited)
         for img_future, lbl_future, lbl_pad, lbl_lookup in zip(
             img_futures, lbl_futures, lbl_pads, lbl_lookups
         ):
-            patch = np.asarray(img_future.result())
+            patch = np.asarray(_result(img_future, vol_info.config))
             if has_img_channel and not wants_channel:
                 c_idx = vol_info.img_axes.index("c")
                 patch = np.squeeze(patch, axis=c_idx)
@@ -1648,7 +1667,7 @@ class VolumeDataset(torch.utils.data.Dataset):
             img_crops.append(patch)
 
             if lbl_future is not None:
-                lbl = np.asarray(lbl_future.result())
+                lbl = np.asarray(_result(lbl_future, vol_info.config))
 
                 if has_lbl_channel and vol_info.lbl_axes is not None:
                     c_idx = vol_info.lbl_axes.index("c")

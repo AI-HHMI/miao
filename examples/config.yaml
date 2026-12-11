@@ -32,4 +32,5 @@ output_axes: "lcxyz" # input will be automatically re-ordered to match this axes
 patch_size: [128, 128, 128]
 bbox_mode: "absolute" # "absolute" (world coords) or "relative" (relative to finest-level crop origin)
 samples_per_epoch: 1000
-cache_bytes: 1073741824
+tensorstore_context:
+  cache_pool: {total_bytes_limit: 1073741824}  # each worker's cache: 1 GB, which is also the default

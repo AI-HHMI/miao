@@ -9,7 +9,8 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-import tensorstore as ts
+
+from miao.store import join_path, open_store, read_json
 
 ZarrVersion = Literal["zarr2", "zarr3"]
 # Every store miao reads: OME-NGFF zarr, or N5 / Neuroglancer precomputed (see miao.formats).
@@ -78,17 +79,10 @@ def detect_zarr_version(path: Path | str) -> ZarrVersion:
 
 
 def _read_array_metadata(
-    array_path: Path, zarr_version: ZarrVersion
+    array_path: Path | str, zarr_version: ZarrVersion
 ) -> tuple[list[int], list[int], np.dtype]:
-    """Read shape, chunks, dtype from a zarr array using tensorstore."""
-    driver = "zarr" if zarr_version == "zarr2" else "zarr3"
-    store = ts.open(
-        {
-            "driver": driver,
-            "kvstore": {"driver": "file", "path": str(array_path)},
-        },
-        open=True,
-    ).result()
+    """Read shape, chunks, dtype from a zarr array (a local path or a URL) using tensorstore."""
+    store = open_store(array_path, zarr_version)
 
     shape = list(store.shape)
     dtype = store.dtype.numpy_dtype
@@ -105,19 +99,19 @@ def _read_array_metadata(
     return shape, chunks, dtype
 
 
-def _read_multiscales(group_path: Path, zarr_version: ZarrVersion) -> dict:
-    """Read the OME-NGFF multiscales metadata from a group directory.
+def _read_multiscales(group_path: Path | str, zarr_version: ZarrVersion) -> dict:
+    """Read the OME-NGFF multiscales metadata from a group directory (a local path or a URL).
 
     Handles both zarr2 (.zattrs with 'multiscales') and
     zarr3 (zarr.json with 'attributes.ome.multiscales' or 'attributes.multiscales').
     """
     if zarr_version == "zarr2":
-        zattrs_path = group_path / ".zattrs"
-        if not zattrs_path.exists():
+        zattrs_path = join_path(group_path, ".zattrs")
+        attrs = read_json(zattrs_path)
+        if attrs is None:
             raise FileNotFoundError(
                 f"No .zattrs found at {zattrs_path}. Is this an OME-NGFF group?"
             )
-        attrs = json.loads(zattrs_path.read_text())
         if "multiscales" not in attrs:
             raise ValueError(
                 f"No 'multiscales' key in .zattrs at {group_path}. "
@@ -126,12 +120,12 @@ def _read_multiscales(group_path: Path, zarr_version: ZarrVersion) -> dict:
         return attrs["multiscales"][0]
 
     # zarr3: metadata is in zarr.json under attributes
-    zarr_json_path = group_path / "zarr.json"
-    if not zarr_json_path.exists():
+    zarr_json_path = join_path(group_path, "zarr.json")
+    data = read_json(zarr_json_path)
+    if data is None:
         raise FileNotFoundError(
             f"No zarr.json found at {zarr_json_path}. Is this an OME-NGFF group?"
         )
-    data = json.loads(zarr_json_path.read_text())
     attributes = data.get("attributes", {})
 
     # OME-NGFF v0.5+: nested under "ome" key
@@ -158,15 +152,14 @@ def read_ome_metadata(
     """Read OME-NGFF metadata for a multiscale group within a zarr container.
 
     Args:
-        zarr_path: Path to the zarr container root.
+        zarr_path: Path to the zarr container root, or its URL (see `miao.store.is_url`).
         group_key: Key/path within the zarr to the OME-NGFF multiscale group
                    (e.g., "raw", "labels/seg").
         zarr_version: "zarr2" or "zarr3".
         requested_scales: Which scale level indices to load metadata for.
                           None means all available scales.
     """
-    zarr_path = Path(zarr_path)
-    group_path = zarr_path / group_key
+    group_path = join_path(zarr_path, group_key)
 
     multiscales = _read_multiscales(group_path, zarr_version)
     axes = multiscales.get("axes", [])
@@ -198,7 +191,7 @@ def read_ome_metadata(
             )
         ds = datasets[level_idx]
         ds_rel_path = ds["path"]
-        array_path = group_path / ds_rel_path
+        array_path = join_path(group_path, ds_rel_path)
 
         # Get scale and translation from coordinateTransformations
         scale_factors = [1.0] * len(axis_names)
